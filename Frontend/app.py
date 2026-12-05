@@ -1,4 +1,5 @@
 import streamlit as st
+import os
 import requests
 import extra_streamlit_components as stx
 from datetime import datetime, timedelta
@@ -18,7 +19,7 @@ st.set_page_config(
     initial_sidebar_state="expanded"
 )
 
-API_URL = "http://127.0.0.1:8001"
+API_URL = os.getenv("API_URL", "http://127.0.0.1:8001").rstrip("/")
 
 # False = the login page is always shown when the app is opened (or refreshed).
 # True  = the login is remembered in a browser cookie for 7 days (auto-login).
