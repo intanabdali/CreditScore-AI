@@ -1,6 +1,7 @@
 
 from fastapi import APIRouter, HTTPException, Depends
 import pymysql
+import json
 
 from app.schemas import CreditScoreInput
 from app.preprocessing import preprocess_input
@@ -83,9 +84,10 @@ def predict_credit_score(
                     credit_score,
                     good_probability,
                     standard_probability,
-                    poor_probability
+                    poor_probability,
+                    input_data
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     user_id,
@@ -95,7 +97,8 @@ def predict_credit_score(
                     str(prediction),
                     probability_result.get("Good", 0),
                     probability_result.get("Standard", 0),
-                    probability_result.get("Poor", 0)
+                    probability_result.get("Poor", 0),
+                    json.dumps(input_data, ensure_ascii=False)
                 )
             )
 
@@ -178,6 +181,7 @@ def get_prediction_history(
                     good_probability,
                     standard_probability,
                     poor_probability,
+                    input_data,
                     created_at
                 FROM predictions
                 WHERE user_id = %s
@@ -198,8 +202,13 @@ def get_prediction_history(
                     "Poor": float(record["poor_probability"] or 0)
                 }
 
+                saved_input = record.get("input_data")
+                if isinstance(saved_input, str):
+                    saved_input = json.loads(saved_input)
+
                 history.append({
                     "id": record["id"],
+                    "input_data": saved_input,
                     "date": record["created_at"].strftime("%Y-%m-%d %H:%M"),
                     "score": record["credit_score"],
                     "probabilities": probabilities
