@@ -1,12 +1,13 @@
+
 fastapi
-uvicorn[standard]
+uvicorn
 pandas
 numpy
 scikit-learn
-PyMySQL>=1.1.1
+pymysql
 python-dotenv
-passlib[bcrypt]
-python-jose[cryptography]
+passlib
+python-jose
 python-multipart
 pydantic[email]
 pytest

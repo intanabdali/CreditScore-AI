@@ -1,7 +1,7 @@
-
 from fastapi import APIRouter, HTTPException, Depends
 import pymysql
 import json
+
 
 from app.schemas import CreditScoreInput
 from app.preprocessing import preprocess_input
@@ -74,6 +74,7 @@ def predict_credit_score(
         # Save prediction to database
         with connection.cursor() as cursor:
 
+            
             cursor.execute(
                 """
                 INSERT INTO predictions (
@@ -101,6 +102,7 @@ def predict_credit_score(
                     json.dumps(input_data, ensure_ascii=False)
                 )
             )
+
 
             prediction_id = cursor.lastrowid
 
@@ -157,6 +159,7 @@ def model_info():
 # USER PREDICTION HISTORY
 # ==========================================
 
+
 @router.get("/predictions/history")
 def get_prediction_history(
     current_user: dict = Depends(get_current_user)
@@ -202,7 +205,9 @@ def get_prediction_history(
                     "Poor": float(record["poor_probability"] or 0)
                 }
 
+                # Get saved input data
                 saved_input = record.get("input_data")
+
                 if isinstance(saved_input, str):
                     saved_input = json.loads(saved_input)
 
@@ -228,6 +233,7 @@ def get_prediction_history(
 
     finally:
         connection.close()
+
 
 
 # ==========================================

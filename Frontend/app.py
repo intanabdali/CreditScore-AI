@@ -3,6 +3,7 @@ import requests
 import extra_streamlit_components as stx
 from datetime import datetime, timedelta
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 
 
@@ -17,10 +18,112 @@ st.set_page_config(
     initial_sidebar_state="expanded"
 )
 
-try:
-    API_URL = st.secrets["API_URL"].rstrip("/")
-except Exception:
-    API_URL = "http://127.0.0.1:8000"
+API_URL = "http://127.0.0.1:8001"
+
+# False = the login page is always shown when the app is opened (or refreshed).
+# True  = the login is remembered in a browser cookie for 7 days (auto-login).
+REMEMBER_LOGIN = False
+
+# Reuse HTTP connections within this user's Streamlit session.
+if "api_http_session" not in st.session_state:
+    st.session_state.api_http_session = requests.Session()
+
+api_session = st.session_state.api_http_session
+
+
+# --------------------------------------------------
+# PAGE DATA CACHE (kept per user session)
+# --------------------------------------------------
+# Profile, history and model info are downloaded ONCE (in parallel, right after
+# login) and kept in st.session_state. Switching pages therefore never waits
+# for the backend. A dataset is only downloaded again when it is changed
+# (profile update, new prediction) or when its time-to-live expires.
+
+DATA_TTL = {
+    "profile": 600,
+    "history": 600,
+    "model_info": 900,
+}
+
+
+def _fetch_data(name, session, token):
+    """Download one dataset. Safe for worker threads (no st.* calls here)."""
+    headers = {"Authorization": f"Bearer {token}"}
+
+    if name == "profile":
+        response = session.get(
+            f"{API_URL}/auth/profile", headers=headers, timeout=20
+        )
+        response.raise_for_status()
+        return response.json()["profile"]
+
+    if name == "history":
+        response = session.get(
+            f"{API_URL}/predictions/history", headers=headers, timeout=20
+        )
+        response.raise_for_status()
+        return response.json().get("history", [])
+
+    response = session.get(f"{API_URL}/model-info", timeout=15)
+    response.raise_for_status()
+    return response.json()
+
+
+def get_data(name, force=False):
+    """Return a dataset from the session cache, downloading it only if needed."""
+    cache = st.session_state.data_cache
+    entry = cache.get(name)
+
+    if entry and not force and time.time() - entry[0] < DATA_TTL[name]:
+        return entry[1]
+
+    value = _fetch_data(name, api_session, st.session_state.access_token)
+    cache[name] = (time.time(), value)
+    return value
+
+
+def set_cached_data(name, value):
+    st.session_state.data_cache[name] = (time.time(), value)
+
+
+def invalidate_data(name):
+    st.session_state.data_cache.pop(name, None)
+
+
+def _is_fresh(name):
+    entry = st.session_state.data_cache.get(name)
+    return bool(entry) and time.time() - entry[0] < DATA_TTL[name]
+
+
+@st.cache_resource
+def _get_executor():
+    return ThreadPoolExecutor(max_workers=6)
+
+
+def warm_up_data():
+    """Download all page datasets at the same time (runs once after login).
+
+    Streamlit may start a second script run while the first one is still
+    waiting; downloads already in flight are reused instead of repeated.
+    """
+    cache = st.session_state.data_cache
+    inflight = st.session_state.data_inflight
+    token = st.session_state.access_token
+    executor = _get_executor()
+
+    for name in ("profile", "history", "model_info"):
+        if not _is_fresh(name) and name not in inflight:
+            inflight[name] = executor.submit(
+                _fetch_data, name, api_session, token
+            )
+
+    for name, future in list(inflight.items()):
+        try:
+            cache[name] = (time.time(), future.result())
+        except Exception:
+            # Not fatal: the page will try again and show its own error.
+            pass
+        inflight.pop(name, None)
 
 
 
@@ -28,7 +131,17 @@ except Exception:
 # PERSISTENT LOGIN COOKIE
 # --------------------------------------------------
 
-cookie_manager = stx.CookieManager(key="creditscore_auth")
+_cookie_manager = None
+
+
+def get_cookie_manager():
+    """Create the browser cookie component only when cookie access is needed."""
+    global _cookie_manager
+
+    if _cookie_manager is None:
+        _cookie_manager = stx.CookieManager(key="creditscore_auth")
+
+    return _cookie_manager
 
 
 
@@ -37,20 +150,28 @@ cookie_manager = stx.CookieManager(key="creditscore_auth")
 # --------------------------------------------------
 
 def set_session_auth_cookie(token):
-    cookie_manager.cookie_manager(
-        method="set",
-        cookie="creditscore_token",
-        value=token,
-        options={
-            "path": "/",
-            "sameSite": "strict"
-        },
+    # Use the library's own set(): it adds the expiry date the browser needs.
+    # (Calling the raw component without "expires" never stored the cookie.)
+    get_cookie_manager().set(
+        "creditscore_token",
+        token,
         key="persist_creditscore_token",
-        default=False
+        path="/",
+        expires_at=datetime.now() + timedelta(days=7),
+        same_site="strict"
     )
 
-    # Keep CookieManager's internal cookie dictionary updated
-    cookie_manager.cookies["creditscore_token"] = token
+
+def delete_session_auth_cookie():
+    # Call the component directly: CookieManager.delete() raises KeyError when
+    # the cookie list has not been loaded yet (always true for a freshly created,
+    # lazily loaded CookieManager).
+    get_cookie_manager().cookie_manager(
+        method="delete",
+        cookie="creditscore_token",
+        key="delete_creditscore_token",
+        default=False
+    )
 
 
 # --------------------------------------------------
@@ -103,10 +224,24 @@ if "current_user" not in st.session_state:
     st.session_state.current_user = None
 if "authenticated" not in st.session_state:
     st.session_state.authenticated = False
+if "auth_validated" not in st.session_state:
+    st.session_state.auth_validated = False
 
 # INITIALIZE LOGOUT FLAG
 if "logout_in_progress" not in st.session_state:
     st.session_state.logout_in_progress = False
+
+# PAGE DATA CACHE + COOKIE WORK THAT MUST HAPPEN AFTER A RERUN
+if "data_cache" not in st.session_state:
+    st.session_state.data_cache = {}
+if "data_warmed" not in st.session_state:
+    st.session_state.data_warmed = False
+if "data_inflight" not in st.session_state:
+    st.session_state.data_inflight = {}
+if "pending_cookie_set" not in st.session_state:
+    st.session_state.pending_cookie_set = None
+if "pending_cookie_delete" not in st.session_state:
+    st.session_state.pending_cookie_delete = False
 
 
 
@@ -399,6 +534,17 @@ div[data-baseweb="select"] > div {
 .auth-note { color:#718096; text-align:center; font-size:13px; }
 .auth-card-title { color:#18385F; font-size:23px; font-weight:750; text-align:center; margin-bottom:5px; }
 
+/* Disabled profile fields: darker, readable text */
+div[data-testid="stTextInput"] input:disabled,
+div[data-testid="stTextArea"] textarea:disabled {
+    color: #333333 !important;
+    -webkit-text-fill-color: #333333 !important;
+    opacity: 1 !important;
+}
+
+/* Hide zero-height helper components (cookie manager) */
+.element-container:has(iframe[height="0"]) { display: none; }
+
 /* Hide Streamlit footer */
 footer { visibility: hidden; }
 </style>
@@ -502,13 +648,18 @@ def text_field(label, key):
 # --------------------------------------------------
 
 def clear_user_session():
-    """Clear the local login session and user-specific page data."""
+    st.session_state.data_cache = {}
+    st.session_state.data_inflight = {}
+    st.session_state.data_warmed = False
+    st.session_state.profile_edit_mode = False
     st.session_state.access_token = None
     st.session_state.current_user = None
     st.session_state.authenticated = False
+    st.session_state.auth_validated = False
     st.session_state.prediction_result = None
     st.session_state.prediction_history = []
     st.session_state.active_page = "Credit Prediction"
+
 
 
 def render_auth_page():
@@ -523,28 +674,59 @@ def render_auth_page():
     )
 
     _, center, _ = st.columns([1, 1.35, 1])
+
     with center:
         with st.container(border=True):
+
             st.markdown(
                 f'<div class="auth-card-title">{st.session_state.auth_mode}</div>',
                 unsafe_allow_html=True
             )
-            st.caption("Login to access your credit score dashboard." if st.session_state.auth_mode == "Login" else "Create an account to get started.")
 
-            
+            st.caption(
+                "Login to access your credit score dashboard."
+                if st.session_state.auth_mode == "Login"
+                else "Create an account to get started."
+            )
+
+            # ==========================================
+            # LOGIN SECTION
+            # ==========================================
+
             if st.session_state.auth_mode == "Login":
+
                 with st.form("login_form"):
-                    email = st.text_input("Email Address", placeholder="you@example.com")
-                    password = st.text_input("Password", type="password", placeholder="Enter your password")
-                    submitted = st.form_submit_button("Login", use_container_width=True, type="primary")
 
-               
+                    email = st.text_input(
+                        "Email Address",
+                        placeholder="you@example.com"
+                    )
+
+                    password = st.text_input(
+                        "Password",
+                        type="password",
+                        placeholder="Enter your password"
+                    )
+
+                    submitted = st.form_submit_button(
+                        "Login",
+                        use_container_width=True,
+                        type="primary"
+                    )
+
+                if st.session_state.pop("registration_success", False):
+                    st.success(
+                        "Account created successfully! Please login."
+                    )
+
                 if submitted:
+
                     if not email.strip() or not password:
                         st.error("Please enter your email and password.")
+
                     else:
                         try:
-                            response = requests.post(
+                            response = api_session.post(
                                 f"{API_URL}/auth/login-json",
                                 json={
                                     "email": email.strip(),
@@ -554,103 +736,162 @@ def render_auth_page():
                             )
 
                             if response.status_code == 200:
+
                                 data = response.json()
                                 token = data["access_token"]
 
-                                set_session_auth_cookie(token) 
+                                # The cookie is written after the login screen
+                                # has been removed (see "AFTER LOGIN" below).
+                                if REMEMBER_LOGIN:
+                                    st.session_state.pending_cookie_set = token
                                 st.session_state.logout_in_progress = False
-                                st.session_state.access_token = token
-                                st.session_state.current_user = data["user"]
-                                st.session_state.authenticated = True
-                                st.session_state.active_page = "Credit Prediction"
-                                st.session_state.prediction_result = None
-                                st.session_state.prediction_history = []
-
-                                st.success("Login successful!")
-
-                            elif response.status_code == 401:
-                                st.error("Invalid email or password.")
-
-                            else:
-                                detail = response.json().get("detail", "Login failed.")
-                                st.error(str(detail))
-
-                        except requests.exceptions.ConnectionError:
-                            st.error("Backend connection failed. Please start the FastAPI server.")
-
-                        except requests.exceptions.RequestException as error:
-                            st.error(f"Login request failed: {error}")
-
-
-                if st.button("Create a new account", use_container_width=True):
-                    st.session_state.auth_mode = "Register"
-                    st.rerun()
-
-                    st.session_state.auth_mode = "Register"
-                    st.rerun()
-
-            else:
-                with st.form("registration_form"):
-                    full_name = st.text_input("Full Name", placeholder="Your full name")
-                    email = st.text_input("Email Address", placeholder="you@example.com")
-                    password = st.text_input("Password", type="password", placeholder="At least 8 characters")
-                    confirm_password = st.text_input("Confirm Password", type="password", placeholder="Re-enter your password")
-                    submitted = st.form_submit_button("Create Account", use_container_width=True, type="primary")
-
-                
-                if submitted:
-                    if not email.strip() or not password:
-                        st.error("Please enter your email and password.")
-                    else:
-                        try:
-                            response = requests.post(
-                                f"{API_URL}/auth/login-json",
-                                json={
-                                    "email": email.strip(),
-                                    "password": password
-                                },
-                                timeout=20
-                            )
-
-                            if response.status_code == 200:
-                                data = response.json()
-                                token = data["access_token"]
-
-                                set_session_auth_cookie(token)
 
                                 st.session_state.access_token = token
                                 st.session_state.current_user = data["user"]
                                 st.session_state.authenticated = True
+                                st.session_state.auth_validated = True
                                 st.session_state.active_page = "Credit Prediction"
                                 st.session_state.prediction_result = None
                                 st.session_state.prediction_history = []
 
-                                st.success("Login successful!")
-                                st.rerun()
+                                # Authentication is now complete.
+                                # The login placeholder will be cleared and the
+                                # dashboard rendered in this same script run.
 
                             elif response.status_code == 401:
                                 st.error("Invalid email or password.")
 
                             else:
                                 try:
-                                    detail = response.json().get("detail", "Login failed.")
+                                    detail = response.json().get(
+                                        "detail",
+                                        "Login failed."
+                                    )
                                 except ValueError:
                                     detail = "Login failed. Please try again."
 
                                 st.error(str(detail))
 
                         except requests.exceptions.ConnectionError:
-                            st.error("Backend connection failed. Please start the FastAPI server.")
+                            st.error(
+                                "Backend connection failed. Please start the FastAPI server."
+                            )
 
                         except requests.exceptions.RequestException as error:
                             st.error(f"Login request failed: {error}")
 
+                if st.button(
+                    "Create a new account",
+                    use_container_width=True
+                ):
+                    st.session_state.auth_mode = "Register"
+                    st.rerun()
 
-                if st.button("Back to Login", use_container_width=True):
+            # ==========================================
+            # REGISTRATION SECTION
+            # ==========================================
+
+            else:
+
+                with st.form("registration_form"):
+
+                    full_name = st.text_input(
+                        "Full Name",
+                        placeholder="Your full name"
+                    )
+
+                    email = st.text_input(
+                        "Email Address",
+                        placeholder="you@example.com"
+                    )
+
+                    password = st.text_input(
+                        "Password",
+                        type="password",
+                        placeholder="At least 8 characters"
+                    )
+
+                    confirm_password = st.text_input(
+                        "Confirm Password",
+                        type="password",
+                        placeholder="Re-enter your password"
+                    )
+
+                    submitted = st.form_submit_button(
+                        "Create Account",
+                        use_container_width=True,
+                        type="primary"
+                    )
+
+                if submitted:
+
+                    if not full_name.strip() or not email.strip() or not password:
+                        st.error("Please complete all fields.")
+
+                    elif len(password) < 8:
+                        st.error(
+                            "Password must contain at least 8 characters."
+                        )
+
+                    elif len(password) > 72:
+                        st.error(
+                            "Password must not exceed 72 characters."
+                        )
+
+                    elif password != confirm_password:
+                        st.error("Passwords do not match.")
+
+                    else:
+                        try:
+                            response = api_session.post(
+                                f"{API_URL}/auth/register",
+                                json={
+                                    "full_name": full_name.strip(),
+                                    "email": email.strip(),
+                                    "password": password
+                                },
+                                timeout=20
+                            )
+
+                            if response.status_code in (200, 201):
+
+                                st.session_state.registration_success = True
+                                st.session_state.auth_mode = "Login"
+                                st.rerun()
+
+                            else:
+                                try:
+                                    detail = response.json().get(
+                                        "detail",
+                                        "Registration failed."
+                                    )
+                                except ValueError:
+                                    detail = "Registration failed. Please try again."
+
+                                st.error(str(detail))
+
+                        except requests.exceptions.ConnectionError:
+                            st.error(
+                                "Backend connection failed. Please start the FastAPI server."
+                            )
+
+                        except requests.exceptions.RequestException as error:
+                            st.error(
+                                f"Registration request failed: {error}"
+                            )
+
+                if st.button(
+                    "Back to Login",
+                    use_container_width=True
+                ):
                     st.session_state.auth_mode = "Login"
                     st.rerun()
 
-    st.markdown('<p class="auth-note">Secure access to your CreditScore AI account</p>', unsafe_allow_html=True)
+    st.markdown(
+        '<p class="auth-note">Secure access to your CreditScore AI account</p>',
+        unsafe_allow_html=True
+    )
+
 
 
 
@@ -668,8 +909,9 @@ if "auth_mode" not in st.session_state:
 
 
 
-if not st.session_state.logout_in_progress:
+if REMEMBER_LOGIN and not st.session_state.logout_in_progress:
     if not st.session_state.access_token:
+        cookie_manager = get_cookie_manager()
         saved_token = cookie_manager.get(
             cookie="creditscore_token"
         )
@@ -682,9 +924,14 @@ if not st.session_state.logout_in_progress:
 # VALIDATE AUTHENTICATION TOKEN
 # --------------------------------------------------
 
-if st.session_state.access_token:
+# --------------------------------------------------
+# VALIDATE AUTHENTICATION TOKEN
+# --------------------------------------------------
+
+if st.session_state.access_token and not st.session_state.auth_validated:
+
     try:
-        auth_check = requests.get(
+        auth_check = api_session.get(
             f"{API_URL}/auth/me",
             headers={
                 "Authorization": f"Bearer {st.session_state.access_token}"
@@ -695,31 +942,70 @@ if st.session_state.access_token:
         if auth_check.status_code == 200:
             st.session_state.current_user = auth_check.json().get("user")
             st.session_state.authenticated = True
+            st.session_state.auth_validated = True
 
         else:
             clear_user_session()
+            st.session_state.auth_validated = False
+            st.session_state.pending_cookie_delete = True
 
     except requests.exceptions.RequestException:
-        st.session_state.authenticated = bool(
+        st.session_state.auth_validated = bool(
             st.session_state.current_user
         )
-
 
 # --------------------------------------------------
 # SHOW LOGIN PAGE IF NOT AUTHENTICATED
 # --------------------------------------------------
 
 if not st.session_state.authenticated:
-    render_auth_page()
-    st.stop()
+    # Remove any login cookie left in the browser (once per browser session).
+    if st.session_state.pending_cookie_delete or (
+        not REMEMBER_LOGIN and not st.session_state.get("old_cookie_cleared")
+    ):
+        delete_session_auth_cookie()
+        st.session_state.pending_cookie_delete = False
+        st.session_state.old_cookie_cleared = True
+
+    auth_placeholder = st.empty()
+
+    with auth_placeholder.container():
+        render_auth_page()
+
+    # Stop only when the user is still unauthenticated.
+    # On successful login, remove the login screen and continue rendering
+    # the dashboard without triggering another full st.rerun().
+    if not st.session_state.authenticated:
+        st.stop()
+    else:
+        auth_placeholder.empty()
 
 
 
+
+
+# --------------------------------------------------
+# AFTER LOGIN: SAVE COOKIE AND PRELOAD PAGE DATA
+# --------------------------------------------------
+
+if st.session_state.pending_cookie_set:
+    set_session_auth_cookie(st.session_state.pending_cookie_set)
+    st.session_state.pending_cookie_set = None
+
+if not st.session_state.data_warmed:
+    with st.spinner("Loading your dashboard..."):
+        warm_up_data()
+        st.session_state.data_warmed = True
 
 
 # --------------------------------------------------
 # SIDEBAR NAVIGATION
 # --------------------------------------------------
+
+def set_active_page(page):
+    """Update the selected page before Streamlit reruns the script."""
+    st.session_state.active_page = page
+
 
 with st.sidebar:
     st.markdown("""
@@ -742,18 +1028,25 @@ with st.sidebar:
         "Settings": ""
     }
 
+    
+
     for page, page_icon in pages.items():
         active = st.session_state.active_page == page
-        if st.button(
+
+        st.button(
             page,
             key=f"nav_{page}",
             use_container_width=True,
-            type="primary" if active else "secondary"
-        ):
-            st.session_state.active_page = page
-            st.rerun()
+            type="primary" if active else "secondary",
+            on_click=set_active_page,
+            args=(page,)
+        )
 
-    st.markdown('<div class="sidebar-divider"></div>', unsafe_allow_html=True)
+    st.markdown(
+        '<div class="sidebar-divider"></div>',
+        unsafe_allow_html=True
+    )
+
     st.markdown("""
         <div class="sidebar-footer">
             <p>CREDITSCORE AI</p>
@@ -761,17 +1054,19 @@ with st.sidebar:
         </div>
     """, unsafe_allow_html=True)
 
-    if st.button("↪ Logout", key="logout_button", use_container_width=True, type="primary"):
+    if st.button(
+        "↪ Logout",
+        key="logout_button",
+        use_container_width=True,
+        type="primary"
+    ):
         st.session_state.logout_in_progress = True
-
-        cookie_manager.delete(
-            "creditscore_token",
-            key="persist_creditscore_token"
-        )
-
         clear_user_session()
+        # The browser cookie is removed on the login screen (next run).
+        st.session_state.pending_cookie_delete = True
         st.session_state.auth_mode = "Login"
         st.rerun()
+
 
 # --------------------------------------------------
 # REUSABLE PAGE HEADING
@@ -936,7 +1231,7 @@ def prediction_page():
 
                 try:
                     with st.spinner("Analyzing customer information..."):
-                        response = requests.post(
+                        response = api_session.post(
     f"{API_URL}/predict",
     json=input_data,
     headers={
@@ -946,6 +1241,14 @@ def prediction_page():
 )
                         response.raise_for_status()
                         result = response.json()
+
+                        if result.get("success"):
+                            # Refresh history now so the History page opens instantly.
+                            invalidate_data("history")
+                            try:
+                                get_data("history")
+                            except requests.exceptions.RequestException:
+                                pass
 
                     if result.get("success"):
                         st.session_state.prediction_result = result
@@ -1035,50 +1338,35 @@ def prediction_page():
 
 def profile_page():
 
-    page_heading("My Profile", "View and manage your account information.")
-
     token = st.session_state.access_token
 
     if not token:
+        page_heading("My Profile", "View and manage your account information.")
         st.warning("Please login to view your profile.")
         return
+
+    # Load the user's profile from a short-lived, token-keyed cache.
+    try:
+        profile = get_data("profile")
+    except requests.exceptions.HTTPError as error:
+        if error.response is not None and error.response.status_code == 401:
+            page_heading("My Profile", "View and manage your account information.")
+            st.error("Your session has expired. Please login again.")
+        else:
+            page_heading("My Profile", "View and manage your account information.")
+            st.error("Unable to load profile information.")
+        return
+    except requests.exceptions.RequestException:
+        page_heading("My Profile", "View and manage your account information.")
+        st.error("Unable to load profile information.")
+        return
+
+    # Render the new page only after its required data is ready.
+    page_heading("My Profile", "View and manage your account information.")
 
     headers = {
         "Authorization": f"Bearer {token}"
     }
-
-    # Fetch profile from backend
-    try:
-        response = requests.get(
-            f"{API_URL}/auth/profile",
-            headers=headers,
-            timeout=20
-        )
-
-        if response.status_code == 401:
-            st.error("Your session has expired. Please login again.")
-            return
-
-        response.raise_for_status()
-
-        profile = response.json()["profile"]
-
-    except requests.exceptions.RequestException:
-        st.error("Unable to load profile information.")
-        return
-
-    # Profile information
-    # Make disabled profile text darker and readable
-    st.markdown("""
-    <style>
-    div[data-testid="stTextInput"] input:disabled,
-    div[data-testid="stTextArea"] textarea:disabled {
-        color: #333333 !important;
-        -webkit-text-fill-color: #333333 !important;
-        opacity: 1 !important;
-    }
-    </style>
-""", unsafe_allow_html=True)
 
     # Edit mode state
     if "profile_edit_mode" not in st.session_state:
@@ -1209,7 +1497,7 @@ def profile_page():
                 }
 
                 try:
-                    update_response = requests.put(
+                    update_response = api_session.put(
                         f"{API_URL}/auth/profile",
                         headers=headers,
                         json=update_data,
@@ -1218,6 +1506,7 @@ def profile_page():
 
                     if update_response.status_code == 200:
 
+                        invalidate_data("profile")
                         st.session_state.profile_edit_mode = False
 
                         st.success("Profile updated successfully!")
@@ -1244,45 +1533,43 @@ def profile_page():
 
 def history_page():
 
+    token = st.session_state.access_token
+
+    if not token:
+        page_heading(
+            "Prediction History",
+            "Review the predictions made during this application session."
+        )
+        st.warning("Please login to view your prediction history.")
+        return
+
+    # Load saved history from a short-lived cache keyed by the user's token.
+    try:
+        history = get_data("history")
+
+    except requests.exceptions.HTTPError as error:
+        page_heading(
+            "Prediction History",
+            "Review the predictions made during this application session."
+        )
+        if error.response is not None and error.response.status_code == 401:
+            st.error("Your session has expired. Please login again.")
+        else:
+            st.error(f"Unable to load prediction history: {error}")
+        return
+
+    except requests.exceptions.RequestException as error:
+        page_heading(
+            "Prediction History",
+            "Review the predictions made during this application session."
+        )
+        st.error(f"Backend connection failed: {error}")
+        return
+
     page_heading(
         "Prediction History",
         "Review the predictions made during this application session."
     )
-
-    # Get saved login token
-    token = st.session_state.access_token
-
-    if not token:
-        st.warning("Please login to view your prediction history.")
-        return
-
-    # Fetch history from MySQL through backend API
-    try:
-        response = requests.get(
-            f"{API_URL}/predictions/history",
-            headers={
-                "Authorization": f"Bearer {token}"
-            },
-            timeout=20
-        )
-
-        response.raise_for_status()
-
-        data = response.json()
-        history = data.get("history", [])
-
-    except requests.exceptions.HTTPError as error:
-
-        if response.status_code == 401:
-            st.error("Your session has expired. Please login again.")
-        else:
-            st.error(f"Unable to load prediction history: {error}")
-
-        return
-
-    except requests.exceptions.RequestException as error:
-        st.error(f"Backend connection failed: {error}")
-        return
 
     # Show empty history message
     if not history:
@@ -1324,6 +1611,13 @@ def history_page():
 # --------------------------------------------------
 
 def about_page():
+    try:
+        info = get_data("model_info")
+    except requests.exceptions.RequestException:
+        page_heading("About CreditScore AI", "Understand the application and its machine learning model.")
+        st.warning("Start the Backend server to view model information.")
+        return
+
     page_heading("About CreditScore AI", "Understand the application and its machine learning model.")
     st.markdown("""
         <div class="panel">
@@ -1334,29 +1628,22 @@ def about_page():
     """, unsafe_allow_html=True)
 
     st.markdown("### Machine Learning Model")
-    try:
-        response = requests.get(f"{API_URL}/model-info", timeout=15)
-        response.raise_for_status()
-        info = response.json()
 
-        c1, c2 = st.columns(2)
-        with c1:
-            st.metric("Model", info.get("model_name", "Not available"))
-        with c2:
-            st.metric("Total Features", info.get("total_features", "Not available"))
+    c1, c2 = st.columns(2)
+    with c1:
+        st.metric("Model", info.get("model_name", "Not available"))
+    with c2:
+        st.metric("Total Features", info.get("total_features", "Not available"))
 
-        st.markdown("### Credit Score Categories")
-        st.write("**Good:** Positive credit score category.")
-        st.write("**Standard:** Moderate credit score category.")
-        st.write("**Poor:** Lower credit score category.")
+    st.markdown("### Credit Score Categories")
+    st.write("**Good:** Positive credit score category.")
+    st.write("**Standard:** Moderate credit score category.")
+    st.write("**Poor:** Lower credit score category.")
 
-        loan_types = info.get("loan_types", [])
-        if loan_types:
-            st.markdown("### Loan Categories")
-            st.write(", ".join(loan_types))
-
-    except requests.exceptions.RequestException:
-        st.warning("Start the Backend server to view model information.")
+    loan_types = info.get("loan_types", [])
+    if loan_types:
+        st.markdown("### Loan Categories")
+        st.write(", ".join(loan_types))
 
 
 
@@ -1390,7 +1677,7 @@ def settings_page():
             return
 
         try:
-            delete_response = requests.delete(
+            delete_response = api_session.delete(
                 f"{API_URL}/predictions/history",
                 headers={
                     "Authorization": f"Bearer {token}"
@@ -1407,6 +1694,7 @@ def settings_page():
             result = delete_response.json()
 
             if result.get("success"):
+                set_cached_data("history", [])
                 st.session_state.prediction_history = []
                 st.session_state.prediction_result = None
 
@@ -1416,9 +1704,6 @@ def settings_page():
                     f"Prediction history cleared successfully! "
                     f"{deleted_count} records deleted."
                 )
-
-                time.sleep(3)
-                st.rerun()
 
             else:
                 st.error("Unable to clear prediction history.")
