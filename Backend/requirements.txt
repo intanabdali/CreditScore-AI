@@ -3,7 +3,7 @@ uvicorn[standard]
 pandas
 numpy
 scikit-learn
-pymysql
+PyMySQL>=1.1.1
 python-dotenv
 passlib[bcrypt]
 python-jose[cryptography]
