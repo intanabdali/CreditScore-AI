@@ -17,7 +17,10 @@ st.set_page_config(
     initial_sidebar_state="expanded"
 )
 
-API_URL = "http://127.0.0.1:8000"
+try:
+    API_URL = st.secrets["API_URL"].rstrip("/")
+except Exception:
+    API_URL = "http://127.0.0.1:8000"
 
 
 
