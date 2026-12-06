@@ -3,6 +3,7 @@ import requests
 import extra_streamlit_components as stx
 from datetime import datetime, timedelta
 import time
+import os
 from concurrent.futures import ThreadPoolExecutor
 
 
@@ -18,7 +19,7 @@ st.set_page_config(
     initial_sidebar_state="expanded"
 )
 
-API_URL = "http://127.0.0.1:8001"
+API_URL = os.getenv("API_URL", "http://127.0.0.1:8001").rstrip("/")
 
 # False = the login page is always shown when the app is opened (or refreshed).
 # True  = the login is remembered in a browser cookie for 7 days (auto-login).
@@ -29,6 +30,8 @@ if "api_http_session" not in st.session_state:
     st.session_state.api_http_session = requests.Session()
 
 api_session = st.session_state.api_http_session
+
+api_session.headers["Connection"] = "close"
 
 
 # --------------------------------------------------
